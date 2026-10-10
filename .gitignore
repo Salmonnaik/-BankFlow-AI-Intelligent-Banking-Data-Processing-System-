@@ -1,0 +1,27 @@
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+
+# Python environments and generated files
+**/.venv/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local databases and uploaded files
+*.db
+*.db-shm
+*.db-wal
+bankflow-backend/storage/uploads/
+
+# Frontend dependencies and build output
+**/node_modules/
+**/dist/
+**/dist-ssr/
+
+# Unrelated empty lockfile at workspace root
+/package-lock.json
