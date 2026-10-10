@@ -1,7 +1,7 @@
 import { api } from "@/services/api";
 import type {
-  Anomaly, AuditLog, BankFile, Batch, CorrectionSuggestion, DashboardSummary, DurationPoint,
-  ErrorBreakdown, ModelStatus, Paginated, ProcessingJob, ProcessingLog, ProcessingPrediction,
+  Anomaly, AuditLog, BankFile, Batch, CorrectionJob, CorrectionSuggestion, CorrectionValidation, DashboardSummary, DurationPoint,
+  CorrectionReasonEntry, ErrorBreakdown, GeminiAnalysis, ModelStatus, Paginated, ProcessingJob, ProcessingLog, ProcessingPrediction,
   SystemSettings, ThroughputPoint, Transaction, ValidationError,
 } from "@/types";
 
@@ -64,6 +64,29 @@ export const bankflowService = {
   async validationErrors(params: PageParams & Partial<Pick<ValidationError, "file_id" | "severity" | "scope" | "resolution_status" | "error_code">> = {}): Promise<Paginated<ValidationError>> {
     return (await api.get<Paginated<ValidationError>>("/validation/errors", { params })).data;
   },
+  async validationError(id: string): Promise<ValidationError> {
+    return (await api.get<ValidationError>(`/validation/errors/${id}`)).data;
+  },
+  async geminiAnalysis(errorId: string): Promise<GeminiAnalysis> {
+    return (await api.post<GeminiAnalysis>(`/validation/errors/${errorId}/gemini-analysis`)).data;
+  },
+  async validateCorrection(errorId: string, value: string): Promise<CorrectionValidation> {
+    return (await api.post<CorrectionValidation>(`/validation/errors/${errorId}/correction/validate`, { value })).data;
+  },
+  async submitCorrection(
+    errorId: string,
+    value: string,
+    reason: string,
+    metadata: { file_id: string; record_id: string; field_name: string; timezone?: string },
+  ): Promise<CorrectionJob> {
+    return (await api.post<CorrectionJob>(`/validation/errors/${errorId}/correction/submit`, { value, reason, ...metadata })).data;
+  },
+  async correctionJob(jobId: string): Promise<CorrectionJob> {
+    return (await api.get<CorrectionJob>(`/correction-jobs/${jobId}`)).data;
+  },
+  async retryCorrectionJob(jobId: string): Promise<CorrectionJob> {
+    return (await api.post<CorrectionJob>(`/correction-jobs/${jobId}/retry`)).data;
+  },
   async exportValidationErrors(params: Record<string, string> = {}): Promise<Blob> {
     return (await api.get<Blob>("/validation/errors/export", { params, responseType: "blob" })).data;
   },
@@ -97,8 +120,11 @@ export const bankflowService = {
   async models(): Promise<ModelStatus[]> {
     return (await api.get<ModelStatus[]>("/ai/models")).data;
   },
-  async auditLogs(params: PageParams & { action?: string; entity_type?: string; user_email?: string } = {}): Promise<Paginated<AuditLog>> {
+  async auditLogs(params: PageParams & { action?: string; entity_type?: string; entity_id?: string; user_email?: string } = {}): Promise<Paginated<AuditLog>> {
     return (await api.get<Paginated<AuditLog>>("/audit-logs", { params })).data;
+  },
+  async correctionHistory(correctionId: string): Promise<Paginated<CorrectionReasonEntry>> {
+    return (await api.get<Paginated<CorrectionReasonEntry>>("/audit-logs", { params: { entity_type: "correction", entity_id: correctionId, page: 1, page_size: 50 } })).data;
   },
   async settings(): Promise<SystemSettings> {
     return (await api.get<SystemSettings>("/settings")).data;

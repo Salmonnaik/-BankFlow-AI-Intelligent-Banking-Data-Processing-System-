@@ -126,6 +126,7 @@ class TransactionOut(ORM):
 class ValidationErrorOut(BaseModel):
     id: str
     file_id: str
+    record_id: str | None = None
     filename: str | None = None
     scope: str
     row_number: int | None
@@ -137,6 +138,7 @@ class ValidationErrorOut(BaseModel):
     suggested_value: str | None
     confidence_score: float | None
     resolution_status: str
+    expected_columns: list[str] = Field(default_factory=list)
 
 
 class CorrectionOut(BaseModel):
@@ -156,6 +158,27 @@ class CorrectionOut(BaseModel):
 
 class CorrectionEdit(BaseModel):
     value: str = Field(min_length=1, max_length=200)
+    reason: str | None = Field(default=None, max_length=500)
+    file_id: str | None = Field(default=None, max_length=36)
+    record_id: str | None = Field(default=None, max_length=36)
+    field_name: str | None = Field(default=None, max_length=50)
+    timezone: str | None = Field(default=None, max_length=64)
+
+
+class CorrectionValidationOut(BaseModel):
+    valid: bool
+    message: str
+
+
+class CorrectionJobOut(ProcessingJobOut):
+    correction_id: str
+    validation_error_id: str
+    validation_result: Literal["pending", "passed", "failed"]
+    anomaly_analysis_result: Literal["pending", "completed", "failed"]
+    ai_analysis_status: Literal["advisory_only"] = "advisory_only"
+    valid_record_count: int
+    rejected_record_count: int
+    anomaly_count: int
 
 
 class AnomalyOut(BaseModel):
@@ -203,6 +226,24 @@ class ModelStatusOut(BaseModel):
     message: str | None
 
 
+class GeminiDiagnosis(BaseModel):
+    explanation: str = Field(max_length=1200)
+    likely_cause: str = Field(max_length=800)
+    why_validation_failed: str = Field(max_length=800)
+    suggested_correction: str | None = Field(default=None, max_length=200)
+    recommended_resolution_steps: list[str] = Field(default_factory=list, max_length=6)
+    potential_impact: str = Field(max_length=800)
+    confidence: float = Field(ge=0.0, le=1.0)
+    human_review_required: bool = True
+
+
+class GeminiAnalysisOut(BaseModel):
+    status: Literal["ok", "unavailable", "error"]
+    model: str | None = None
+    analysis: GeminiDiagnosis | None = None
+    message: str | None = None
+
+
 # ---- dashboard / analytics
 class DashboardSummary(BaseModel):
     files_processed: int
@@ -211,6 +252,9 @@ class DashboardSummary(BaseModel):
     files_failed: int
     success_rate: float | None
     rejected_records: int
+    open_errors: int
+    resolved_errors: int
+    rejected_errors: int
     files_with_anomalies: int
     avg_processing_seconds: float | None
     avg_predicted_seconds: float | None

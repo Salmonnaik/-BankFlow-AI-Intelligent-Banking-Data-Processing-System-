@@ -16,6 +16,7 @@ from app.schemas import (
     SettingsOut, SettingsUpdate, ThroughputPoint,
 )
 from app.services.audit import SETTING_DEFAULTS, get_setting, record_audit
+from app.services.integration_bridge import get_repo_model_status
 from app.services.ml import MIN_SAMPLES_FOR_DURATION_MODEL
 
 router = APIRouter(tags=["insights"])
@@ -29,6 +30,9 @@ async def dashboard_summary(session: Session, _: CurrentUser) -> DashboardSummar
     failed = counts.get("failed", 0) + counts.get("quarantined", 0)
     finished = processed + failed
     rejected = (await session.execute(select(func.coalesce(func.sum(BankFile.rejected_record_count), 0)))).scalar_one()
+    error_counts = dict((await session.execute(
+        select(ValidationError.resolution_status, func.count()).group_by(ValidationError.resolution_status)
+    )).all())
     with_anoms = (await session.execute(select(func.count()).where(BankFile.anomaly_count > 0))).scalar_one()
     avg_actual = (await session.execute(
         select(func.avg(BankFile.actual_duration_seconds)).where(BankFile.status.in_(_DONE)))).scalar_one()
@@ -41,6 +45,9 @@ async def dashboard_summary(session: Session, _: CurrentUser) -> DashboardSummar
         files_failed=failed,
         success_rate=round(processed / finished * 100, 1) if finished else None,
         rejected_records=int(rejected or 0),
+        open_errors=int(error_counts.get("open", 0) + error_counts.get("suggested", 0)),
+        resolved_errors=int(error_counts.get("resolved", 0)),
+        rejected_errors=int(error_counts.get("rejected", 0)),
         files_with_anomalies=with_anoms,
         avg_processing_seconds=round(avg_actual, 3) if avg_actual is not None else None,
         avg_predicted_seconds=round(avg_pred, 3) if avg_pred is not None else None,
@@ -103,24 +110,29 @@ async def model_status(session: Session, _: CurrentUser) -> list[ModelStatusOut]
         .where(BankFile.status.in_(_DONE), BankFile.actual_duration_seconds.is_not(None))
     )).all()
     n = len(hist)
+    repo_status = get_repo_model_status()
     if n >= MIN_SAMPLES_FOR_DURATION_MODEL:
         X = np.array([[s / 1048576, 1.0 if t == "excel" else 0.0] for s, t, _, _ in hist])
         y = np.array([d for _, _, d, _ in hist])
         model = LinearRegression().fit(X, y)
         pred = model.predict(X)
         ss_res, ss_tot = float(((y - pred) ** 2).sum()), float(((y - y.mean()) ** 2).sum())
+        base_msg = "Metrics are measured on the training data, not held-out data."
+        repo_msg = " Repo-root duration regressor artifact is available." if repo_status.get("processing_time", {}).get("available") else ""
         processing = ModelStatusOut(
             model_name="processing_time", status="trained", version=f"linear-regression-n{n}",
             trained_at=max(c for *_, c in hist), training_samples=n,
             metrics=[ModelMetric(name="in_sample_mae_seconds", value=round(float(np.abs(y - pred).mean()), 4)),
                      ModelMetric(name="in_sample_r2", value=round(1 - ss_res / ss_tot, 4) if ss_tot else 0.0)],
-            message="Metrics are measured on the training data, not held-out data.",
+            message=base_msg + repo_msg,
         )
     else:
+        base_msg = f"Needs {MIN_SAMPLES_FOR_DURATION_MODEL - n} more completed file(s) to train. Estimates use a size-based heuristic until then."
+        repo_msg = " Repo-root duration regressor artifact is available." if repo_status.get("processing_time", {}).get("available") else ""
         processing = ModelStatusOut(
             model_name="processing_time", status="insufficient_data", version="heuristic-v1", trained_at=None,
             training_samples=n, metrics=[],
-            message=f"Needs {MIN_SAMPLES_FOR_DURATION_MODEL - n} more completed file(s) to train. Estimates use a size-based heuristic until then.",
+            message=base_msg + repo_msg,
         )
 
     analysed = (await session.execute(select(func.count()).select_from(Transaction).where(Transaction.validation_status == "valid"))).scalar_one()
@@ -146,13 +158,16 @@ async def model_status(session: Session, _: CurrentUser) -> list[ModelStatusOut]
 @router.get("/audit-logs", response_model=Paginated[AuditLogOut])
 async def audit_logs(
     session: Session, _: Annotated[User, require("audit:view")], page: Pagination,
-    action: str | None = None, entity_type: str | None = None, user_email: str | None = None,
+    action: str | None = None, entity_type: str | None = None, entity_id: str | None = None,
+    user_email: str | None = None,
 ) -> Paginated[AuditLogOut]:
     stmt = select(AuditLog)
     if action:
         stmt = stmt.where(AuditLog.action == action)
     if entity_type:
         stmt = stmt.where(AuditLog.entity_type == entity_type)
+    if entity_id:
+        stmt = stmt.where(AuditLog.entity_id == entity_id)
     if user_email:
         stmt = stmt.where(AuditLog.user_email == user_email.lower())
     items, total = await paginate(session, stmt.order_by(AuditLog.created_at.desc(), AuditLog.id), page)

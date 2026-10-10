@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _DEV_SECRET = "dev-only-insecure-secret-change-me"
@@ -25,6 +25,10 @@ class Settings(BaseSettings):
     worker_concurrency: int = 4
     stage_delay_seconds: float = 0.0
     default_max_retries: int = 3
+
+    gemini_api_key: str | None = Field(default=None, alias="GEMINI_API_KEY")
+    gemini_model: str = Field(default="gemini-3.5-flash-lite", alias="GEMINI_MODEL")
+    gemini_timeout_seconds: int = Field(default=20, alias="GEMINI_TIMEOUT_SECONDS")
 
     seed_demo_users: bool = True
     demo_password: str = "bankflow123"

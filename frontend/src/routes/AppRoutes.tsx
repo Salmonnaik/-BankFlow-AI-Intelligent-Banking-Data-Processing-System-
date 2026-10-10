@@ -1,6 +1,6 @@
 
 import { lazy, Suspense } from "react";
-import { Route, Routes } from "react-router-dom";
+import { Route, Routes, useParams } from "react-router-dom";
 
 import LandingPage from "../pages/LandingPage";
 import { FullPageLoader } from "@/components/common/Loaders";
@@ -19,6 +19,11 @@ const InsightsPage = lazy(() => import("@/pages/BankFlowPages").then((module) =>
 const AnalyticsPage = lazy(() => import("@/pages/BankFlowPages").then((module) => ({ default: module.AnalyticsPage })));
 const AuditPage = lazy(() => import("@/pages/BankFlowPages").then((module) => ({ default: module.AuditPage })));
 const SettingsPage = lazy(() => import("@/pages/BankFlowPages").then((module) => ({ default: module.SettingsPage })));
+
+function ResolutionRoute() {
+  const { fileId = "", errorId = "" } = useParams();
+  return <ResolutionPage key={`${fileId}:${errorId}`} />;
+}
 
 export function AppRoutes() {
   return (
@@ -76,6 +81,13 @@ export function AppRoutes() {
               path="resolution"
               element={
                 <ResolutionPage />
+              }
+            />
+
+            <Route
+              path="resolution/:fileId/:errorId?"
+              element={
+                <ResolutionRoute />
               }
             />
 

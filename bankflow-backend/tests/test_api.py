@@ -25,6 +25,18 @@ def wait_done(client, headers, batch_id, timeout=30):
     pytest.fail("processing timed out")
 
 
+def wait_correction_job(client, headers, job_id, timeout=10):
+    end = time.time() + timeout
+    while time.time() < end:
+        response = client.get(f"/api/correction-jobs/{job_id}", headers=headers)
+        assert response.status_code == 200, response.text
+        job = response.json()
+        if job["status"] in {"completed", "failed"}:
+            return job
+        time.sleep(0.05)
+    pytest.fail("correction processing timed out")
+
+
 # ---------------------------------------------------------------- auth
 def test_login_contract(client):
     r = client.post("/api/auth/login", json={"email": "ADMIN@bankflow.demo", "password": "test-password"})
@@ -195,6 +207,258 @@ def test_correction_approve_edit_reject_flow(client, operator, viewer, tmp_path)
     # audit trail captured
     audit = client.get("/api/audit-logs?entity_type=correction", headers=operator).json()
     assert {a["action"] for a in audit["items"]} >= {"correction.approved", "correction.rejected"}
+
+
+def test_end_to_end_error_resolution_job(client, operator, viewer, monkeypatch):
+    from app.schemas import GeminiDiagnosis
+    from app.services import gemini
+
+    source = CSV_HEADER + "FLOW-1,1234567890,22.50,usd,2026-09-01T10:00:00+00:00,credit\n"
+    uploaded = client.post("/api/batches", headers=operator,
+                           files=[("files", ("flow.csv", source.encode(), "text/csv"))])
+    assert uploaded.status_code == 201, uploaded.text
+    batch = wait_done(client, operator, uploaded.json()["id"])
+    file = batch["files"][0]
+    errors = client.get(f"/api/validation/errors?file_id={file['id']}&page_size=100", headers=operator).json()
+    error = next(item for item in errors["items"] if item["error_code"] == "INVALID_CURRENCY")
+
+    detail = client.get(f"/api/validation/errors/{error['id']}", headers=operator)
+    assert detail.status_code == 200
+    assert detail.json()["file_id"] == file["id"] and detail.json()["original_value"] == "usd"
+    assert client.get(f"/api/validation/errors/{error['id']}").status_code == 401
+
+    captured_prompt = []
+
+    def fake_generate(prompt):
+        captured_prompt.append(prompt)
+        return GeminiDiagnosis(
+            explanation="The validator expects an ISO currency code.",
+            likely_cause="The value used lowercase letters.",
+            why_validation_failed="Currency codes must match a supported uppercase code.",
+            suggested_correction="INVENTED",
+            recommended_resolution_steps=["Review the deterministic suggestion."],
+            potential_impact="An invalid code prevents the row from passing validation.",
+            confidence=0.9,
+            human_review_required=True,
+        )
+
+    monkeypatch.setattr(gemini.settings, "gemini_api_key", "test-key")
+    monkeypatch.setattr(gemini, "_generate_sync", fake_generate)
+    diagnosis = client.post(f"/api/validation/errors/{error['id']}/gemini-analysis", headers=operator)
+    assert diagnosis.status_code == 200, diagnosis.text
+    assert diagnosis.json()["analysis"]["suggested_correction"] == "USD"
+    assert "1234567890" not in captured_prompt[0] and "usd" not in captured_prompt[0]
+
+    monkeypatch.setattr(gemini.settings, "gemini_api_key", None)
+    unavailable = client.post(f"/api/validation/errors/{error['id']}/gemini-analysis", headers=operator)
+    assert unavailable.status_code == 200 and unavailable.json()["status"] == "unavailable"
+    ordinary_upload = client.post(
+        "/api/batches", headers=operator,
+        files=[csv_file("without-gemini", rows=1)],
+    )
+    assert wait_done(client, operator, ordinary_upload.json()["id"])["files"][0]["status"] == "completed"
+
+    validation_url = f"/api/validation/errors/{error['id']}/correction/validate"
+    submit_url = f"/api/validation/errors/{error['id']}/correction/submit"
+    assert client.post(validation_url, headers=viewer, json={"value": "USD"}).status_code == 403
+    assert client.post(submit_url, headers=viewer, json={"value": "USD"}).status_code == 403
+    assert client.post(validation_url, headers=operator, json={"value": "NOT-A-CURRENCY"}).json()["valid"] is False
+
+    failed_response = client.post(submit_url, headers=operator, json={"value": "NOT-A-CURRENCY"})
+    assert failed_response.status_code == 202, failed_response.text
+    failed_job = wait_correction_job(client, operator, failed_response.json()["id"])
+    assert failed_job["status"] == "failed" and failed_job["validation_result"] == "failed"
+    still_open = client.get(f"/api/validation/errors/{error['id']}", headers=operator).json()
+    assert still_open["resolution_status"] == "suggested"
+
+    submitted = client.post(submit_url, headers=operator, json={"value": "USD"})
+    assert submitted.status_code == 202, submitted.text
+    completed_job = wait_correction_job(client, operator, submitted.json()["id"])
+    assert completed_job["status"] == "completed"
+    assert completed_job["validation_result"] == "passed"
+    assert completed_job["anomaly_analysis_result"] == "completed"
+    assert completed_job["rejected_record_count"] == 0
+    duplicate_submit = client.post(submit_url, headers=operator, json={"value": "USD"})
+    assert duplicate_submit.status_code == 202 and duplicate_submit.json()["id"] == submitted.json()["id"]
+    resolved = client.get(f"/api/validation/errors/{error['id']}", headers=operator).json()
+    assert resolved["resolution_status"] == "resolved"
+    transactions = client.get(f"/api/files/{file['id']}/transactions", headers=operator).json()
+    assert transactions["items"][0]["validation_status"] == "valid"
+    assert transactions["items"][0]["currency"] == "USD"
+
+    audit = client.get(f"/api/audit-logs?entity_type=correction", headers=operator).json()["items"]
+    actions = [item["action"] for item in audit if item["entity_id"] == submitted.json()["correction_id"]]
+    assert "correction.submitted" in actions and "correction.approved" in actions
+    assert actions.count("correction.approved") == 1
+    assert not any(item["action"] == "correction.approved" and item["entity_id"] == failed_response.json()["correction_id"]
+                   and item["created_at"] < failed_job.get("completed_at", "") for item in audit)
+    summary = client.get("/api/dashboard/summary", headers=operator).json()
+    assert summary["resolved_errors"] >= 1
+
+
+def test_future_timestamp_correction_flow(client, operator, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from app.models import ValidationError
+    from app.schemas import GeminiDiagnosis
+    from app.services import gemini
+
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    invalid_timestamp = (now + timedelta(days=3)).isoformat().replace("+00:00", "Z")
+    corrected_timestamp = (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    source = CSV_HEADER + f"TIME-1,1234567890,22.50,USD,{invalid_timestamp},credit\n"
+    uploaded = client.post("/api/batches", headers=operator,
+                           files=[("files", ("future-time.csv", source.encode(), "text/csv"))])
+    assert uploaded.status_code == 201, uploaded.text
+    batch = wait_done(client, operator, uploaded.json()["id"])
+    file = batch["files"][0]
+    errors = client.get(f"/api/validation/errors?file_id={file['id']}&page_size=100", headers=operator).json()
+    error = next(item for item in errors["items"] if item["error_code"] == "FUTURE_TIMESTAMP")
+    assert error["scope"] == "record" and error["field_name"] == "transaction_timestamp"
+    assert error["row_number"] == 1 and error["original_value"] == invalid_timestamp
+    error_detail = client.get(f"/api/validation/errors/{error['id']}", headers=operator).json()
+    assert error_detail["record_id"]
+
+    captured_prompt = []
+
+    def fake_generate(prompt):
+        captured_prompt.append(prompt)
+        return GeminiDiagnosis(
+            explanation="The timestamp is ahead of the permitted validation window.",
+            likely_cause="The source timestamp may be misconfigured.",
+            why_validation_failed="The deterministic validator allows no more than 24 hours in the future.",
+            suggested_correction=corrected_timestamp,
+            recommended_resolution_steps=["Verify the actual time with the source system."],
+            potential_impact="The transaction could be assigned to the wrong reporting period.",
+            confidence=0.95,
+            human_review_required=False,
+        )
+
+    monkeypatch.setattr(gemini.settings, "gemini_api_key", "test-key")
+    monkeypatch.setattr(gemini, "_generate_sync", fake_generate)
+    diagnosis = client.post(f"/api/validation/errors/{error['id']}/gemini-analysis", headers=operator)
+    assert diagnosis.status_code == 200 and diagnosis.json()["status"] == "ok"
+    assert diagnosis.json()["analysis"]["suggested_correction"] is None
+    assert diagnosis.json()["analysis"]["human_review_required"] is True
+    assert any("source system" in step for step in diagnosis.json()["analysis"]["recommended_resolution_steps"])
+    assert invalid_timestamp in captured_prompt[0] and "transaction_timestamp" in captured_prompt[0]
+    assert "Required schema fields: transaction_id, account_number, amount, currency, transaction_timestamp, transaction_type" in captured_prompt[0]
+    assert "1234567890" not in captured_prompt[0] and "22.50" not in captured_prompt[0]
+
+    validate_url = f"/api/validation/errors/{error['id']}/correction/validate"
+    submit_url = f"/api/validation/errors/{error['id']}/correction/submit"
+    rejected_preview = client.post(validate_url, headers=operator, json={"value": invalid_timestamp})
+    assert rejected_preview.status_code == 200 and rejected_preview.json()["valid"] is False
+    accepted_preview = client.post(validate_url, headers=operator, json={"value": corrected_timestamp})
+    assert accepted_preview.status_code == 200 and accepted_preview.json()["valid"] is True
+
+    reason = "Verified against the originating batch timestamp."
+    submission = {
+        "value": corrected_timestamp, "reason": reason, "file_id": file["id"],
+        "record_id": error_detail["record_id"], "field_name": "transaction_timestamp", "timezone": "UTC",
+    }
+    incomplete = client.post(submit_url, headers=operator, json={"value": corrected_timestamp, "reason": reason})
+    assert incomplete.status_code == 422
+    wrong_record = {**submission, "record_id": "not-the-transaction-id"}
+    assert client.post(submit_url, headers=operator, json=wrong_record).status_code == 409
+    wrong_timezone = {**submission, "timezone": "Mars/Noctis"}
+    assert client.post(submit_url, headers=operator, json=wrong_timezone).status_code == 422
+    submitted = client.post(submit_url, headers=operator,
+                            json=submission)
+    assert submitted.status_code == 202, submitted.text
+    job = wait_correction_job(client, operator, submitted.json()["id"])
+    assert job["status"] == "completed" and job["validation_result"] == "passed"
+    duplicate = client.post(submit_url, headers=operator, json=submission)
+    assert duplicate.status_code == 202 and duplicate.json()["id"] == submitted.json()["id"]
+    final_error = client.get(f"/api/validation/errors/{error['id']}", headers=operator).json()
+    assert final_error["resolution_status"] == "resolved"
+    rows = client.get(f"/api/files/{file['id']}/transactions", headers=operator).json()["items"]
+    assert rows[0]["validation_status"] == "valid"
+    assert rows[0]["transaction_timestamp"] == corrected_timestamp.replace("Z", "+00:00")
+    history = client.get(
+        f"/api/audit-logs?entity_type=correction&entity_id={submitted.json()['correction_id']}",
+        headers=operator,
+    )
+    assert history.status_code == 200
+    submitted_audit = next(item for item in history.json()["items"] if item["action"] == "correction.submitted")
+    assert submitted_audit["details"]["reason"] == reason
+    assert submitted_audit["details"]["record_id"] == error_detail["record_id"]
+    assert submitted_audit["details"]["timezone"] == "UTC"
+
+
+@pytest.mark.parametrize(
+    ("code", "provider_status", "expected_status", "message_fragment"),
+    [
+        (401, "UNAUTHENTICATED", "unavailable", "credentials were rejected"),
+        (403, "PERMISSION_DENIED", "unavailable", "credentials were rejected"),
+        (404, "NOT_FOUND", "unavailable", "unavailable or retired"),
+        (429, "RESOURCE_EXHAUSTED", "unavailable", "rate limit"),
+        (400, "INVALID_ARGUMENT", "error", "request format"),
+        (503, "UNAVAILABLE", "error", "temporarily unavailable"),
+    ],
+)
+def test_gemini_provider_errors_are_classified_without_secrets(
+    monkeypatch, code, provider_status, expected_status, message_fragment,
+):
+    import asyncio
+    from app.models import ValidationError
+    from app.services import gemini
+
+    class ProviderError(Exception):
+        def __init__(self):
+            super().__init__("provider failure")
+            self.code = code
+            self.status = provider_status
+
+    def fail_generation(_prompt):
+        raise ProviderError()
+
+    monkeypatch.setattr(gemini.settings, "gemini_api_key", "test-key-not-a-secret")
+    monkeypatch.setattr(gemini, "_generate_sync", fail_generation)
+    error = ValidationError(
+        id="synthetic-provider-error", file_id="synthetic-provider-file", scope="record", row_number=1,
+        field_name="currency", original_value="usd", error_code="INVALID_CURRENCY",
+        error_message="Currency must be a supported ISO 4217 code.", severity="medium",
+        suggested_value="USD", confidence_score=0.98, resolution_status="suggested",
+    )
+
+    result = asyncio.run(gemini.generate_gemini_error_analysis(error))
+
+    assert result.status == expected_status
+    assert message_fragment in result.message
+    assert "test-key-not-a-secret" not in result.message
+
+
+def test_file_level_schema_error_requires_corrected_file(client, operator, monkeypatch):
+    from app.schemas import GeminiDiagnosis
+    from app.services import gemini
+
+    schema_csv = "transaction_id,account_number,amount,currency,transaction_timestamp\nSCHEMA-1,1234567890,10,USD,2026-09-01T10:00:00+00:00\n"
+    uploaded = client.post("/api/batches", headers=operator,
+                           files=[("files", ("schema.csv", schema_csv.encode(), "text/csv"))])
+    batch = wait_done(client, operator, uploaded.json()["id"])
+    file_id = batch["files"][0]["id"]
+    errors = client.get(f"/api/validation/errors?file_id={file_id}", headers=operator).json()
+    error = next(item for item in errors["items"] if item["error_code"] == "SCHEMA_MISMATCH")
+    assert "transaction_type" in error["expected_columns"]
+    assert error["expected_columns"] == ["transaction_id", "account_number", "amount", "currency", "transaction_timestamp", "transaction_type"]
+    monkeypatch.setattr(gemini.settings, "gemini_api_key", "test-key")
+    monkeypatch.setattr(gemini, "_generate_sync", lambda _prompt: GeminiDiagnosis(
+        explanation="The required columns are absent.", likely_cause="An outdated file template was used.",
+        why_validation_failed="The deterministic schema validator requires the named columns.",
+        suggested_correction="transaction_type", recommended_resolution_steps=["Upload a corrected file."],
+        potential_impact="The file cannot be processed.", confidence=0.9, human_review_required=False,
+    ))
+    diagnosis = client.post(f"/api/validation/errors/{error['id']}/gemini-analysis", headers=operator)
+    assert diagnosis.status_code == 200 and diagnosis.json()["status"] == "ok"
+    assert diagnosis.json()["analysis"]["suggested_correction"] is None
+    assert diagnosis.json()["analysis"]["human_review_required"] is True
+
+    response = client.post(
+        f"/api/validation/errors/{error['id']}/correction/submit", headers=operator,
+        json={"value": "transaction_type"},
+    )
+    assert response.status_code == 409
+    assert "corrected file" in response.json()["error"]["message"]
 
 
 def test_anomaly_review(client, operator, viewer):

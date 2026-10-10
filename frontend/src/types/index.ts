@@ -29,7 +29,9 @@ export type FileStatus =
 
 export type ProcessingStage =
   | "received" | "queued" | "parsing" | "schema_validation"
-  | "record_validation" | "anomaly_detection" | "loading" | "finalizing";
+  | "record_validation" | "anomaly_detection" | "loading" | "finalizing"
+  | "correction_submitted" | "deterministic_validation" | "saving_correction" | "anomaly_analysis"
+  | "validation_failed" | "analysis_failed" | "processing_failed" | "completed";
 
 export type BatchStatus = "registered" | "processing" | "completed" | "completed_with_errors" | "failed";
 export type Severity = "low" | "medium" | "high" | "critical";
@@ -112,6 +114,7 @@ export interface Transaction {
 export interface ValidationError {
   id: string;
   file_id: string;
+  record_id: string | null;
   filename?: string;
   scope: "file" | "record";
   row_number: number | null;
@@ -123,6 +126,15 @@ export interface ValidationError {
   suggested_value: string | null;
   confidence_score: number | null; // 0–1
   resolution_status: ResolutionStatus;
+  expected_columns: string[];
+}
+
+export interface CorrectionReasonEntry {
+  id: string;
+  user_email: string | null;
+  action: string;
+  details: Record<string, unknown>;
+  created_at: string;
 }
 
 export interface CorrectionSuggestion {
@@ -138,6 +150,22 @@ export interface CorrectionSuggestion {
   status: "pending" | "approved" | "rejected";
   reviewed_by: string | null;
   reviewed_at: string | null;
+}
+
+export interface CorrectionJob extends ProcessingJob {
+  correction_id: string;
+  validation_error_id: string;
+  validation_result: "pending" | "passed" | "failed";
+  anomaly_analysis_result: "pending" | "completed" | "failed";
+  ai_analysis_status: "advisory_only";
+  valid_record_count: number;
+  rejected_record_count: number;
+  anomaly_count: number;
+}
+
+export interface CorrectionValidation {
+  valid: boolean;
+  message: string;
 }
 
 /* ---------- AI / ML ---------- */
@@ -181,6 +209,22 @@ export interface ModelStatus {
   message: string | null;
 }
 
+export interface GeminiAnalysis {
+  status: "ok" | "unavailable" | "error";
+  model: string | null;
+  analysis: {
+    explanation: string;
+    likely_cause: string;
+    why_validation_failed: string;
+    suggested_correction: string | null;
+    recommended_resolution_steps: string[];
+    potential_impact: string;
+    confidence: number;
+    human_review_required: boolean;
+  } | null;
+  message: string | null;
+}
+
 /* ---------- Dashboard ---------- */
 export interface DashboardSummary {
   files_processed: number;
@@ -189,6 +233,9 @@ export interface DashboardSummary {
   files_failed: number;
   success_rate: number | null; // 0–100, null when nothing has finished
   rejected_records: number;
+  open_errors: number;
+  resolved_errors: number;
+  rejected_errors: number;
   files_with_anomalies: number;
   avg_processing_seconds: number | null;
   avg_predicted_seconds: number | null;

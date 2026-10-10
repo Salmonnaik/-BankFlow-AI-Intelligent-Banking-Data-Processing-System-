@@ -1,6 +1,6 @@
 from app.models import Anomaly, CorrectionSuggestion, ValidationError
 from app.schemas import AnomalyOut, CorrectionOut, ValidationErrorOut
-from app.services.validation import mask_account
+from app.services.validation import REQUIRED_COLUMNS, mask_account
 
 _SENSITIVE_FIELDS = {"account_number"}
 
@@ -18,6 +18,7 @@ def validation_error_out(e: ValidationError, filename: str | None) -> Validation
         error_code=e.error_code, error_message=e.error_message, severity=e.severity,
         suggested_value=_mask_if_sensitive(e.field_name, e.suggested_value),
         confidence_score=e.confidence_score, resolution_status=e.resolution_status,
+        expected_columns=REQUIRED_COLUMNS if e.scope == "file" and e.error_code == "SCHEMA_MISMATCH" else [],
     )
 
 

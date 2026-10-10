@@ -10,6 +10,8 @@ from app.core.config import settings
 from app.core.db import init_db
 from app.core.errors import install_error_handlers
 from app.seed import seed_demo_users
+from app.services.integration_bridge import ensure_ml_project_on_path
+from app.services.correction_jobs import resume_correction_jobs
 from app.services.processing import manager
 from app.services.realtime import hub
 
@@ -18,10 +20,12 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    ensure_ml_project_on_path()
     Path(settings.upload_dir).mkdir(parents=True, exist_ok=True)
     await init_db()  # create_all is fine for dev; use Alembic migrations for production schema changes
     await seed_demo_users()
     await manager.start(settings.worker_concurrency)
+    await resume_correction_jobs()
     yield
     await manager.stop()
 

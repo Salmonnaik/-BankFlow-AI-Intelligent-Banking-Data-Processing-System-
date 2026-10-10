@@ -12,8 +12,11 @@ os.environ["BANKFLOW_DEMO_PASSWORD"] = "test-password"
 os.environ["BANKFLOW_STAGE_DELAY_SECONDS"] = "0"
 os.environ["BANKFLOW_MAX_FILE_SIZE_MB"] = "1"
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+sys.path.insert(0, str(REPO_ROOT))
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
